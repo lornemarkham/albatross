@@ -6,10 +6,10 @@
 // Skipped, not failed, without them. Run:  npm run test:local
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
-import type { SupabaseClient } from "@supabase/supabase-js";
+import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 
 const HOME_SRC = process.env.ELK_HOME_SRC ?? path.join(homedir(), "lodge-tmp/elk-home");
 const KITCHEN = process.cwd();
@@ -25,7 +25,7 @@ import { loadShoppingList } from "../src/lib/companion/shopping";
 import { SharedRecipeStore } from "../src/lib/sharedRecipeStore";
 import { RECIPE_EXTRA, ENTRY_EXTRA } from "./defaults.ts";
 
-type H = { admin(sql: string, p?: unknown[]): Promise<any[]>; signedIn(w: "alice" | "bob" | "carol"): Promise<SupabaseClient>; client(): SupabaseClient; stop(): Promise<void> };
+type H = { url: string; anonKey: string; admin(sql: string, p?: unknown[]): Promise<any[]>; signedIn(w: "alice" | "bob" | "carol"): Promise<SupabaseClient>; client(): SupabaseClient; stop(): Promise<void> };
 let h: H; let alice: SupabaseClient; let bob: SupabaseClient; let aliceId: string; let bobId: string;
 const mem = () => { const m = new Map<string, string>(); return { getItem: (k: string) => m.get(k) ?? null, setItem: (k: string, v: string) => void m.set(k, v), removeItem: (k: string) => void m.delete(k) }; };
 
@@ -165,12 +165,44 @@ test("permissions: a signed-in non-member and a stranger see no household food, 
   assert.ok(direct.error || (direct.data ?? []).length === 0, "direct lot writes are denied");
 });
 
-// KNOWN GAP (reported, not fixed here): ELK Home has no Supabase Storage API (only /files/v1/upload, which attaches a
-// file to an Inventory item), so Kitchen's family photo store cannot reach it. `todo` keeps the gap visible without
-// failing the suite; when a local Kitchen photo path exists, this starts passing and the todo should be removed.
-test("family photos: Kitchen's shared photo store works against the local server", { skip, todo: "ELK Home has no Storage API for Kitchen photos" }, async () => {
+// ELK Home has no Supabase Storage API, so Kitchen's own local server (scripts/serve-local.mjs) provides the part of it
+// that Kitchen's photo store uses, with the bytes on Metatron's disk. Same SharedPhotoStore class, unchanged.
+test("family photos: Kitchen's shared photo store works through Kitchen's local server (stored once, family only)", { skip }, async () => {
   const { SharedPhotoStore } = await import("../src/lib/photos");
-  const store = new SharedPhotoStore(alice);
-  await store.put("test-photo-1", new Blob([new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3])], { type: "image/jpeg" }));
-  assert.equal(await store.has("test-photo-1"), true);
+  const { createKitchenServer } = await import("../scripts/serve-local.mjs");
+  const dir = mkdtempSync(path.join(tmpdir(), "kitchen-photos-"));
+  const srv = createKitchenServer({ upstream: h.url, photosDir: dir, distDir: dir });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(srv.address() as { port: number }).port}`;
+  try {
+    const viaKitchen = async (who: "alice" | "bob" | "carol") => {
+      const c = await h.signedIn(who);
+      const session = (await c.auth.getSession()).data.session!;
+      return createClient(base, h.anonKey, { auth: { persistSession: false, autoRefreshToken: false }, global: { headers: { Authorization: `Bearer ${session.access_token}` } } });
+    };
+    const a = await viaKitchen("alice");
+    const store = new SharedPhotoStore(a);
+    const bytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]);
+    await store.put("test-photo-1", new Blob([bytes], { type: "image/jpeg" }));
+    assert.equal(await store.has("test-photo-1"), true);
+    assert.deepEqual(new Uint8Array(await (await store.get("test-photo-1"))!.arrayBuffer()), bytes);
+    // A second upload with the same id changes nothing and is not an error; the first photo stays.
+    await store.put("test-photo-1", new Blob([new Uint8Array([0xff, 0xd8, 0xff, 9, 9])], { type: "image/jpeg" }));
+    assert.deepEqual(new Uint8Array(await (await store.get("test-photo-1"))!.arrayBuffer()), bytes);
+    // Voice notes and clips use the same store.
+    await store.put("note-1.webm", new Blob([new Uint8Array([1, 2, 3])], { type: "audio/webm" }));
+    assert.equal(await store.has("note-1.webm"), true);
+    // Not a photo type: refused. Not signed in / not family: refused, and nothing is readable.
+    await assert.rejects(store.put("x.jpg", new Blob(["<script>"], { type: "text/html" })));
+    const anon = createClient(base, h.anonKey, { auth: { persistSession: false } });
+    assert.equal(await new SharedPhotoStore(anon).has("test-photo-1"), false);
+    await assert.rejects(new SharedPhotoStore(anon).put("anon.jpg", new Blob([bytes], { type: "image/jpeg" })));
+    // carol is signed in but not (yet) a family member: the database says no, so Kitchen's server says no.
+    const carol = await viaKitchen("carol");
+    assert.equal(await new SharedPhotoStore(carol).has("test-photo-1"), false);
+    await assert.rejects(new SharedPhotoStore(carol).put("carol.jpg", new Blob([bytes], { type: "image/jpeg" })));
+    // Traversal is not a path.
+    const bad = await fetch(`${base}/storage/v1/object/kitchen-photos/..%2F..%2Fetc%2Fpasswd`, { headers: { apikey: h.anonKey, authorization: `Bearer ${(await a.auth.getSession()).data.session?.access_token ?? ""}` } });
+    assert.ok(bad.status >= 400);
+  } finally { await new Promise((r) => srv.close(r)); rmSync(dir, { recursive: true, force: true }); }
 });
